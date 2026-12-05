@@ -1,0 +1,25 @@
+name: Build AC4Tools v1.08
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Compile AC4Tools
+        shell: cmd
+        run: build.bat
+
+      - name: Upload compiled ASI
+        uses: actions/upload-artifact@v4
+        with:
+          name: AC4Tools-v1.08
+          path: release/
+          if-no-files-found: error
