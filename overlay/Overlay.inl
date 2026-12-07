@@ -247,7 +247,7 @@ bool InitImGui(IDXGISwapChain* swapChain) {
         g_device->Release(); g_device = nullptr;
         return false;
     }
-    if (g_supportedBuild) InitConsole();
+    if (g_supportedBuild && !g_deferredGameplayBuild) InitConsole();
     g_gameWindow = desc.OutputWindow;
 
     // Do not retain a swap-chain back buffer between Present calls.
@@ -270,9 +270,9 @@ bool InitImGui(IDXGISwapChain* swapChain) {
     }
 
     // Unsupported builds never replace the game's window procedure.
-    if (!g_supportedBuild) {
+    if (!g_supportedBuild || g_deferredGameplayBuild) {
         g_imguiReady = true;
-        Log("Deferred diagnostic ImGui initialized without window subclassing.");
+        Log(g_supportedBuild ? "Experimental gameplay ImGui initialized without window subclassing." : "Deferred diagnostic ImGui initialized without window subclassing.");
         return true;
     }
 
@@ -617,6 +617,7 @@ void DrawMenu() {
     }
 
     if (!g_supportedBuild) ImGui::TextWrapped("Unsupported executable: all gameplay features are disabled. See System for the detected SHA256.");
+    else if (g_deferredGameplayBuild) ImGui::TextWrapped("Experimental executable profile: mismatched patches stay disabled. Keyboard/mouse polling only; input capture and controller hooks are disabled.");
     if (ImGui::BeginTabBar("Tabs")) {
         ImGui::BeginDisabled(!g_supportedBuild || g_stopping.load());
         if (ImGui::BeginTabItem("Ship")) {
@@ -1273,7 +1274,7 @@ void DrawMenu() {
                 DrawInfoRow("Game size", g_gameExeSizeText);
                 DrawInfoRow("Game timestamp", g_gameExeTimestampText);
                 DrawInfoRow("Game SHA256", g_gameExeSha256Text);
-                DrawInfoRow("Gameplay build gate", g_supportedBuild ? "supported" : "disabled: unsupported build or image base");
+                DrawInfoRow("Gameplay build gate", g_supportedBuild ? (g_deferredGameplayBuild ? "experimental exact build" : "supported") : "disabled: unsupported build or image base");
                 DrawInfoRow("Supported exe", kSupportedGameExe);
                 DrawInfoRow("Supported size", kSupportedGameSize);
                 DrawInfoRow("Supported timestamp", kSupportedGameTimestamp);
@@ -1439,12 +1440,19 @@ HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT
         stateGuard.unlock();
         return g_originalPresent(swapChain, syncInterval, flags);
     }
+    if (g_deferredGameplayBuild && !g_imguiReady) {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (FAILED(swapChain->GetDesc(&desc)) || desc.OutputWindow != GetForegroundWindow()) {
+            stateGuard.unlock();
+            return g_originalPresent(swapChain, syncInterval, flags);
+        }
+    }
     if ((!g_imguiReady && !InitImGui(swapChain)) || !IsOverlaySwapChain(swapChain)) {
         stateGuard.unlock();
         return g_originalPresent(swapChain, syncInterval, flags);
     }
 
-    if (g_supportedBuild) {
+    if (!g_deferredGameplayBuild) {
         BeginControllerPollingFrame();
         UpdateGamepadStates();
         PollControllerDevices();
@@ -1483,11 +1491,11 @@ HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT
             g_menuOpen = false;
             ReleaseMenuInputState();
         }
-        UpdateMouseWindowLock();
-        if (g_supportedBuild) {
+        if (!g_deferredGameplayBuild) {
+            UpdateMouseWindowLock();
             ProcessGamepadCapture();
-            ProcessHotkeys();
         }
+        ProcessHotkeys();
         if (g_freeCamEnabled) {
             UpdateFreeCam();
         }

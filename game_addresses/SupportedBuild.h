@@ -7,6 +7,8 @@ constexpr const char* kSupportedGameSize = "45,056,040 bytes";
 constexpr const char* kSupportedGameTimestamp = "2023-11-14 14:41:36";
 constexpr const char* kSupportedGameSha256 =
     "732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD";
+// Experimental exact-build profile. All original per-site checks still apply.
+constexpr const char* kDeferredGameplaySha256 = "4E7BD72F256DCA58A5D5C5D112D2689B60B195FDCBA973E6501BDA6BB4876E1D";
 
 constexpr std::uintptr_t kGetPlayerRootAddress = 0x0054D4D0;
 constexpr std::uintptr_t kGetActorFromRootAddress = 0x0070E810;

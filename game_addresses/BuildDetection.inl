@@ -70,6 +70,7 @@ bool CalculateFileSha256(const char* path, char* out, std::size_t outSize) {
 
 void InitGameInfo() {
     g_supportedBuild = false;
+    g_deferredGameplayBuild = false;
     g_toggleHoodReady = g_toggleCrouchReady = false;
     g_freeCamHotkeyReady = g_lockConsumablesHotkeyReady = false;
     if (!GetModuleFileNameA(nullptr, g_gameExePath, MAX_PATH)) {
@@ -109,6 +110,8 @@ void InitGameInfo() {
     // Absolute virtual addresses also require the original image base (no relocation).
     g_supportedBuild = IsSupportedBuild(g_gameExeName, g_gameExeSha256Text,
         reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)), kSupportedGameSha256);
+    g_deferredGameplayBuild = IsSupportedBuild(g_gameExeName, g_gameExeSha256Text,
+        reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)), kDeferredGameplaySha256);
     g_toggleHoodReady = g_toggleCrouchReady = g_supportedBuild;
     g_freeCamHotkeyReady = g_lockConsumablesHotkeyReady = g_supportedBuild;
 }
@@ -121,7 +124,9 @@ void LogGameInfo() {
 
     if (_stricmp(g_gameExeSha256Text, "unknown") == 0) {
         LogWarn("Could not calculate game executable SHA256; all gameplay features are disabled.");
-    } else if (_stricmp(g_gameExeSha256Text, kSupportedGameSha256) != 0) {
+    } else if (g_deferredGameplayBuild) {
+        LogWarn("Recognized experimental AC4 executable. Gameplay activation deferred until the menu hotkey; patch-site checks remain required.");
+    } else if (!g_supportedBuild) {
         LogWarnf("Game executable SHA256 mismatch; all gameplay features disabled. Supported SHA256: %s", kSupportedGameSha256);
     }
 }

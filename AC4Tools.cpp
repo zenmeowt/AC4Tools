@@ -48,7 +48,8 @@ CaveRegistry g_caves;
 std::atomic<bool> g_stopping{false};
 std::atomic<bool> g_stopped{false};
 bool g_finishingGameState = false; // Protected by g_stateLock; shutdown-only game calls.
-bool g_supportedBuild = false; // Set once, before installing any callbacks.
+bool g_supportedBuild = false; // Set before installing any callbacks.
+bool g_deferredGameplayBuild = false; // Exact alternate executable; explicit deferred activation.
 void PublishCaveState();
 
 

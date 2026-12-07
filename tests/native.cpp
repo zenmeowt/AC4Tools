@@ -14,6 +14,10 @@ bool TestBuildGate() {
     CHECK(!g_supportedBuild);
     CHECK(!g_toggleHoodReady && !g_toggleCrouchReady && !g_freeCamHotkeyReady && !g_lockConsumablesHotkeyReady);
     CHECK(IsSupportedBuild("AC4BFSP.exe", kSupportedGameSha256, 0x400000, kSupportedGameSha256));
+    CHECK(!g_deferredGameplayBuild);
+    CHECK(IsSupportedBuild("AC4BFSP.exe", kDeferredGameplaySha256, 0x400000, kDeferredGameplaySha256));
+    CHECK(!IsSupportedBuild("AC4BFSP.exe", kDeferredGameplaySha256, 0x500000, kDeferredGameplaySha256));
+    CHECK(!IsSupportedBuild("AC4BFSP.exe", kDeferredGameplaySha256, 0x400000, kSupportedGameSha256));
     CHECK(!IsSupportedBuild("renamed.exe", kSupportedGameSha256, 0x400000, kSupportedGameSha256));
     CHECK(!IsSupportedBuild("AC4BFSP.exe", "unknown", 0x400000, kSupportedGameSha256));
     CHECK(!IsSupportedBuild("AC4BFSP.exe", kSupportedGameSha256, 0x500000, kSupportedGameSha256));

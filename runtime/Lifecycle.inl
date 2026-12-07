@@ -50,7 +50,7 @@ DWORD WINAPI MainThread(void*) {
         StateGuard stateGuard(g_stateLock);
         InitModuleDir(); InitGameInfo(); LoadConfig(); LogGameInfo();
         if (!g_supportedBuild) {
-            LogWarn("Gameplay disabled: supported SHA256 and image base are required.");
+            if (!g_deferredGameplayBuild) LogWarn("Gameplay disabled: supported SHA256 and image base are required.");
             char path[MAX_PATH]{};
             ConfigPath(path, sizeof(path));
             diagnosticMode = GetPrivateProfileIntA("System", "EnableUnsupportedOverlay", 0, path);
@@ -60,7 +60,11 @@ DWORD WINAPI MainThread(void*) {
                 g_stopped.store(true);
                 return 0;
             }
-            LogWarn("Unsupported executable: gameplay and input hooks remain disabled.");
+            if (g_deferredGameplayBuild && diagnosticMode == 1) {
+                LogWarn("Experimental gameplay profile selected; activation deferred. Input hooks and window subclassing remain disabled.");
+            } else {
+                LogWarn("Diagnostic mode: gameplay and input hooks remain disabled.");
+            }
             Logf("Deferred diagnostics mode %d: no hooks until the menu hotkey is pressed and released in the foreground game.", diagnosticMode);
         }
     }
@@ -93,12 +97,19 @@ DWORD WINAPI MainThread(void*) {
         if (!g_supportedBuild) {
             g_diagnosticProbeOnly = diagnosticMode == 2;
             g_menuOpen = !g_diagnosticProbeOnly;
-            Log(g_diagnosticProbeOnly ? "Activating DXGI forwarding-only probe." : "Activating deferred diagnostic overlay.");
+            if (g_deferredGameplayBuild && diagnosticMode == 1) {
+                g_supportedBuild = true;
+                g_toggleHoodReady = g_toggleCrouchReady = true;
+                g_freeCamHotkeyReady = g_lockConsumablesHotkeyReady = true;
+                LogWarn("Activating experimental gameplay profile; mismatched patches will be refused individually.");
+            } else {
+                Log(g_diagnosticProbeOnly ? "Activating DXGI forwarding-only probe." : "Activating deferred diagnostic overlay.");
+            }
         }
         PublishCaveState();
         if (g_supportedBuild) InstallPatches();
         const bool overlayReady = InstallDx11Hook();
-        if (overlayReady && g_supportedBuild) {
+        if (overlayReady && g_supportedBuild && !g_deferredGameplayBuild) {
             InstallDirectInputHook(); InstallKeyboardStateHooks(); InstallXInputHooks();
         }
         if (!overlayReady || !g_hooks.EnableAll()) {
