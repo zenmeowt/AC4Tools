@@ -45,6 +45,7 @@ bool ShutdownRuntime() {
 
 DWORD WINAPI MainThread(void*) {
     if (!IsTargetGameProcess()) { g_stopped.store(true); return 0; }
+    int diagnosticMode = 0;
     {
         StateGuard stateGuard(g_stateLock);
         InitModuleDir(); InitGameInfo(); LoadConfig(); LogGameInfo();
@@ -52,13 +53,47 @@ DWORD WINAPI MainThread(void*) {
             LogWarn("Gameplay disabled: supported SHA256 and image base are required.");
             char path[MAX_PATH]{};
             ConfigPath(path, sizeof(path));
-            if (GetPrivateProfileIntA("System", "EnableUnsupportedOverlay", 0, path) != 1) {
-                LogWarn("Unsupported executable: AC4Tools stopped before installing any hooks. EnableUnsupportedOverlay=1 opts into keyboard-only diagnostics.");
+            diagnosticMode = GetPrivateProfileIntA("System", "EnableUnsupportedOverlay", 0, path);
+            if (diagnosticMode != 1 && diagnosticMode != 2) {
+                LogWarn("Unsupported executable: AC4Tools stopped before installing any hooks. EnableUnsupportedOverlay=1 opts into deferred diagnostics; 2 selects a forwarding-only probe.");
                 g_stopping.store(true);
                 g_stopped.store(true);
                 return 0;
             }
-            LogWarn("Unsupported executable: diagnostic overlay only; gameplay and input hooks remain disabled.");
+            LogWarn("Unsupported executable: gameplay and input hooks remain disabled.");
+            Logf("Deferred diagnostics mode %d: no hooks until the menu hotkey is pressed and released in the foreground game.", diagnosticMode);
+        }
+    }
+    if (!g_supportedBuild) {
+        // No DXGI discovery, hooks or ImGui before the user explicitly activates
+        // diagnostics from the running game. Require a fresh press in this process.
+        bool armed = false;
+        bool pressed = false;
+        while (!g_stopping.load()) {
+            DWORD pid = 0;
+            HWND foreground = GetForegroundWindow();
+            if (foreground) GetWindowThreadProcessId(foreground, &pid);
+            const bool down = g_menuHotkey != 0 && (GetAsyncKeyState(g_menuHotkey) & 0x8000) != 0;
+            if (pid != GetCurrentProcessId()) {
+                armed = false;
+                pressed = false;
+            } else if (!down) {
+                if (pressed) break;
+                armed = true;
+            } else if (armed) {
+                pressed = true;
+            }
+            Sleep(25);
+        }
+        if (g_stopping.load()) { g_stopped.store(true); return 0; }
+    }
+    {
+        StateGuard stateGuard(g_stateLock);
+        if (g_stopping.load()) { g_stopped.store(true); return 0; }
+        if (!g_supportedBuild) {
+            g_diagnosticProbeOnly = diagnosticMode == 2;
+            g_menuOpen = !g_diagnosticProbeOnly;
+            Log(g_diagnosticProbeOnly ? "Activating DXGI forwarding-only probe." : "Activating deferred diagnostic overlay.");
         }
         PublishCaveState();
         if (g_supportedBuild) InstallPatches();
@@ -75,6 +110,7 @@ DWORD WINAPI MainThread(void*) {
         Sleep(250);
         StateGuard stateGuard(g_stateLock);
         if (g_stopping.load()) break;
+        if (!g_supportedBuild) continue;
         UpdateTimeScaleInterval();
         ApplyNoCannonCooldownPatch(); ApplyStealthModePatch();
         ApplyEagleVisionSprintPatch(); ApplyKillCiviliansNoDesyncPatch();

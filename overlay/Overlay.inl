@@ -35,6 +35,8 @@ void ApplyRedStyle() {
 
 // Protected by g_stateLock; Present must not render during ResizeBuffers.
 unsigned int g_resizeInProgress = 0;
+// 2 is a pure DXGI forwarding probe; 1 enables the deferred read-only overlay.
+bool g_diagnosticProbeOnly = false;
 
 void ReleaseRenderTarget() {
     if (g_renderTarget) {
@@ -245,7 +247,7 @@ bool InitImGui(IDXGISwapChain* swapChain) {
         g_device->Release(); g_device = nullptr;
         return false;
     }
-    InitConsole();
+    if (g_supportedBuild) InitConsole();
     g_gameWindow = desc.OutputWindow;
 
     // Do not retain a swap-chain back buffer between Present calls.
@@ -265,6 +267,13 @@ bool InitImGui(IDXGISwapChain* swapChain) {
         g_gameWindow = nullptr;
         LogWarn("AC4Tools ImGui backend initialization failed.");
         return false;
+    }
+
+    // Unsupported builds never replace the game's window procedure.
+    if (!g_supportedBuild) {
+        g_imguiReady = true;
+        Log("Deferred diagnostic ImGui initialized without window subclassing.");
+        return true;
     }
 
     // Note for future overlay troubleshooting:
@@ -1342,9 +1351,91 @@ bool IsOverlaySwapChain(IDXGISwapChain* swapChain) {
     return sameDevice;
 }
 
+void RenderOverlayDrawData(IDXGISwapChain* swapChain) {
+    ImDrawData* drawData = ImGui::GetDrawData();
+    // A closed menu must not modify the game's output-merger state.
+    if (g_menuOpen && drawData && drawData->TotalVtxCount > 0 && CreateRenderTarget(swapChain)) {
+        ID3D11RenderTargetView* previousTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ID3D11DepthStencilView* previousDepth = nullptr;
+        g_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                      previousTargets, &previousDepth);
+        // Preserve pixel-shader UAV bindings by skipping unusual OM configurations.
+        ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
+        g_context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0,
+                                                           D3D11_PS_CS_UAV_REGISTER_COUNT, uavs);
+        bool hasUavs = false;
+        for (auto* uav : uavs) {
+            if (uav) { hasUavs = true; uav->Release(); }
+        }
+        if (!hasUavs) {
+            g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
+            ImGui_ImplDX11_RenderDrawData(drawData);
+            g_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                          previousTargets, previousDepth);
+        }
+        for (auto* target : previousTargets) {
+            if (target) target->Release();
+        }
+        if (previousDepth) previousDepth->Release();
+        // Release the overlay's own reference before forwarding Present.
+        ReleaseRenderTarget();
+    }
+}
+
+// Called only from Present with the state lock held. No gameplay, subclassing,
+// input hooks, cursor clipping, or gamepad polling in unsupported diagnostics.
+void RenderUnsupportedDiagnostics(IDXGISwapChain* swapChain) {
+    if (g_diagnosticProbeOnly) return;
+    static bool menuWasDown = false;
+    HWND foreground = GetForegroundWindow();
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (!foreground || FAILED(swapChain->GetDesc(&desc)) || desc.OutputWindow != foreground) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(foreground, &pid);
+    if (pid != GetCurrentProcessId()) return;
+    const bool menuDown = g_menuHotkey != 0 && (GetAsyncKeyState(g_menuHotkey) & 0x8000) != 0;
+    if (menuDown && !menuWasDown) {
+        g_menuOpen = !g_menuOpen;
+        Log(g_menuOpen ? "Diagnostic menu requested." : "Diagnostic menu closed.");
+    }
+    menuWasDown = menuDown;
+    if (!g_menuOpen) return;
+    if (!g_imguiReady) {
+        Log("Initializing deferred diagnostic overlay.");
+        if (!InitImGui(swapChain)) {
+            g_menuOpen = false;
+            LogWarn("Deferred diagnostic overlay initialization failed.");
+            return;
+        }
+    }
+    if (!IsOverlaySwapChain(swapChain)) return;
+    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    ImGui::SetNextWindowSize(ImVec2(620, 180), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("AC4Tools - Unsupported build", nullptr, ImGuiWindowFlags_NoInputs)) {
+        ImGui::TextWrapped("Diagnostic mode only. Gameplay patches and input hooks are disabled.");
+        ImGui::TextWrapped("Executable SHA256: %s", g_gameExeSha256Text);
+        ImGui::TextWrapped("Press the menu hotkey again to close.");
+    }
+    ImGui::End();
+    ImGui::Render();
+    RenderOverlayDrawData(swapChain);
+}
+
 HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags) {
     StateGuard stateGuard(g_stateLock);
     if (g_stopping.load() || g_resizeInProgress != 0 || (flags & DXGI_PRESENT_TEST)) {
+        stateGuard.unlock();
+        return g_originalPresent(swapChain, syncInterval, flags);
+    }
+    if (!g_supportedBuild) {
+        static bool firstPresent = true;
+        if (firstPresent) {
+            firstPresent = false;
+            Log("Deferred DX11 Present callback reached.");
+        }
+        RenderUnsupportedDiagnostics(swapChain);
         stateGuard.unlock();
         return g_originalPresent(swapChain, syncInterval, flags);
     }
@@ -1420,34 +1511,7 @@ HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT
         }
 
         ImGui::Render();
-        ImDrawData* drawData = ImGui::GetDrawData();
-        // A closed menu must not modify the game's output-merger state.
-        if (g_menuOpen && drawData && drawData->TotalVtxCount > 0 && CreateRenderTarget(swapChain)) {
-            ID3D11RenderTargetView* previousTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-            ID3D11DepthStencilView* previousDepth = nullptr;
-            g_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
-                                          previousTargets, &previousDepth);
-            // Preserve pixel-shader UAV bindings by skipping unusual OM configurations.
-            ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
-            g_context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0,
-                                                               D3D11_PS_CS_UAV_REGISTER_COUNT, uavs);
-            bool hasUavs = false;
-            for (auto* uav : uavs) {
-                if (uav) { hasUavs = true; uav->Release(); }
-            }
-            if (!hasUavs) {
-                g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
-                ImGui_ImplDX11_RenderDrawData(drawData);
-                g_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
-                                              previousTargets, previousDepth);
-            }
-            for (auto* target : previousTargets) {
-                if (target) target->Release();
-            }
-            if (previousDepth) previousDepth->Release();
-            // Release the overlay's own reference before forwarding Present.
-            ReleaseRenderTarget();
-        }
+        RenderOverlayDrawData(swapChain);
     }
 
     PublishCaveState();
@@ -1463,7 +1527,7 @@ HRESULT __stdcall HookResizeBuffers(IDXGISwapChain* swapChain,
                                     UINT swapChainFlags) {
     StateGuard stateGuard(g_stateLock);
     ++g_resizeInProgress;
-    if (g_imguiReady && !g_stopping.load()) {
+    if ((g_imguiReady || !g_supportedBuild) && !g_stopping.load()) {
         Logf("DX11 swap chain resize detected: %ux%u.", width, height);
     }
     // No AC4Tools back-buffer reference survives Present. ImGui's device objects
@@ -1478,7 +1542,7 @@ HRESULT __stdcall HookResizeBuffers(IDXGISwapChain* swapChain,
         swapChainFlags);
     stateGuard.lock();
     --g_resizeInProgress;
-    if (!g_stopping.load() && g_imguiReady) {
+    if (!g_stopping.load() && (g_imguiReady || !g_supportedBuild)) {
         if (FAILED(hr)) {
             LogWarnf("DX11 ResizeBuffers failed: HRESULT=0x%08X.", static_cast<unsigned int>(hr));
         } else {
