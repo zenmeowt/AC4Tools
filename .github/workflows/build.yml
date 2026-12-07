@@ -2,6 +2,9 @@ name: Build AC4Tools v1.08
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/ac4-startup-resize-compat
 
 jobs:
   build:

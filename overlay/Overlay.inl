@@ -33,6 +33,9 @@ void ApplyRedStyle() {
     colors[ImGuiCol_TabActive] = ImVec4(0.48f, 0.12f, 0.16f, 1.00f);
 }
 
+// Protected by g_stateLock; Present must not render during ResizeBuffers.
+unsigned int g_resizeInProgress = 0;
+
 void ReleaseRenderTarget() {
     if (g_renderTarget) {
         g_renderTarget->Release();
@@ -229,25 +232,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
 }
 
 bool InitImGui(IDXGISwapChain* swapChain) {
-    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_device)))) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapChain->GetDesc(&desc)) || !IsWindow(desc.OutputWindow)) return false;
+    DWORD windowProcess = 0;
+    GetWindowThreadProcessId(desc.OutputWindow, &windowProcess);
+    if (windowProcess != GetCurrentProcessId()) return false;
+    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_device))) || !g_device) {
+        return false;
+    }
+    g_device->GetImmediateContext(&g_context);
+    if (!g_context) {
+        g_device->Release(); g_device = nullptr;
         return false;
     }
     InitConsole();
-    g_device->GetImmediateContext(&g_context);
-
-    DXGI_SWAP_CHAIN_DESC desc{};
-    swapChain->GetDesc(&desc);
     g_gameWindow = desc.OutputWindow;
 
-    CreateRenderTarget(swapChain);
+    // Do not retain a swap-chain back buffer between Present calls.
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.ConfigWindowsMoveFromTitleBarOnly = false;
     ApplyRedStyle();
-    ImGui_ImplWin32_Init(g_gameWindow);
-    ImGui_ImplDX11_Init(g_device, g_context);
+    const bool win32Ready = ImGui_ImplWin32_Init(g_gameWindow);
+    const bool dx11Ready = win32Ready && ImGui_ImplDX11_Init(g_device, g_context);
+    if (!dx11Ready) {
+        if (win32Ready) ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        g_context->Release(); g_context = nullptr;
+        g_device->Release(); g_device = nullptr;
+        g_gameWindow = nullptr;
+        LogWarn("AC4Tools ImGui backend initialization failed.");
+        return false;
+    }
 
     // Note for future overlay troubleshooting:
     // We briefly tested a Present-time "re-hook" here that checked the current
@@ -1313,19 +1331,33 @@ void DrawMenu() {
     ImGui::End();
 }
 
+// Do not render onto a different window or a swap chain owned by another device.
+bool IsOverlaySwapChain(IDXGISwapChain* swapChain) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapChain->GetDesc(&desc)) || desc.OutputWindow != g_gameWindow) return false;
+    ID3D11Device* device = nullptr;
+    if (FAILED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) || !device) return false;
+    const bool sameDevice = device == g_device;
+    device->Release();
+    return sameDevice;
+}
+
 HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags) {
     StateGuard stateGuard(g_stateLock);
-    if (g_stopping.load()) {
+    if (g_stopping.load() || g_resizeInProgress != 0 || (flags & DXGI_PRESENT_TEST)) {
         stateGuard.unlock();
         return g_originalPresent(swapChain, syncInterval, flags);
     }
-    if (!g_imguiReady) {
-        InitImGui(swapChain);
+    if ((!g_imguiReady && !InitImGui(swapChain)) || !IsOverlaySwapChain(swapChain)) {
+        stateGuard.unlock();
+        return g_originalPresent(swapChain, syncInterval, flags);
     }
 
-    BeginControllerPollingFrame();
-    UpdateGamepadStates();
-    PollControllerDevices();
+    if (g_supportedBuild) {
+        BeginControllerPollingFrame();
+        UpdateGamepadStates();
+        PollControllerDevices();
+    }
 
     static bool menuWasDown = false;
     const bool menuIsDown =
@@ -1361,8 +1393,10 @@ HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT
             ReleaseMenuInputState();
         }
         UpdateMouseWindowLock();
-        ProcessGamepadCapture();
-        ProcessHotkeys();
+        if (g_supportedBuild) {
+            ProcessGamepadCapture();
+            ProcessHotkeys();
+        }
         if (g_freeCamEnabled) {
             UpdateFreeCam();
         }
@@ -1386,12 +1420,33 @@ HRESULT __stdcall HookPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT
         }
 
         ImGui::Render();
-        if (!g_renderTarget) {
-            CreateRenderTarget(swapChain);
-        }
-        if (g_renderTarget) {
-            g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
-            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        ImDrawData* drawData = ImGui::GetDrawData();
+        // A closed menu must not modify the game's output-merger state.
+        if (g_menuOpen && drawData && drawData->TotalVtxCount > 0 && CreateRenderTarget(swapChain)) {
+            ID3D11RenderTargetView* previousTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+            ID3D11DepthStencilView* previousDepth = nullptr;
+            g_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                          previousTargets, &previousDepth);
+            // Preserve pixel-shader UAV bindings by skipping unusual OM configurations.
+            ID3D11UnorderedAccessView* uavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
+            g_context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0,
+                                                               D3D11_PS_CS_UAV_REGISTER_COUNT, uavs);
+            bool hasUavs = false;
+            for (auto* uav : uavs) {
+                if (uav) { hasUavs = true; uav->Release(); }
+            }
+            if (!hasUavs) {
+                g_context->OMSetRenderTargets(1, &g_renderTarget, nullptr);
+                ImGui_ImplDX11_RenderDrawData(drawData);
+                g_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                              previousTargets, previousDepth);
+            }
+            for (auto* target : previousTargets) {
+                if (target) target->Release();
+            }
+            if (previousDepth) previousDepth->Release();
+            // Release the overlay's own reference before forwarding Present.
+            ReleaseRenderTarget();
         }
     }
 
@@ -1407,12 +1462,13 @@ HRESULT __stdcall HookResizeBuffers(IDXGISwapChain* swapChain,
                                     DXGI_FORMAT newFormat,
                                     UINT swapChainFlags) {
     StateGuard stateGuard(g_stateLock);
-    if (g_imguiReady) {
-        ImGui_ImplDX11_InvalidateDeviceObjects();
-        ReleaseRenderTarget();
+    ++g_resizeInProgress;
+    if (g_imguiReady && !g_stopping.load()) {
         Logf("DX11 swap chain resize detected: %ux%u.", width, height);
     }
-
+    // No AC4Tools back-buffer reference survives Present. ImGui's device objects
+    // are not swap-chain buffers. Never hold our lock across the game's resize.
+    stateGuard.unlock();
     const HRESULT hr = g_originalResizeBuffers(
         swapChain,
         bufferCount,
@@ -1420,13 +1476,14 @@ HRESULT __stdcall HookResizeBuffers(IDXGISwapChain* swapChain,
         height,
         newFormat,
         swapChainFlags);
-
-    if (SUCCEEDED(hr) && g_imguiReady && !g_stopping.load()) {
-        CreateRenderTarget(swapChain);
-        ImGui_ImplDX11_CreateDeviceObjects();
-    } else if (FAILED(hr)) {
-        LogWarnf("DX11 ResizeBuffers failed: HRESULT=0x%08X.", static_cast<unsigned int>(hr));
+    stateGuard.lock();
+    --g_resizeInProgress;
+    if (!g_stopping.load() && g_imguiReady) {
+        if (FAILED(hr)) {
+            LogWarnf("DX11 ResizeBuffers failed: HRESULT=0x%08X.", static_cast<unsigned int>(hr));
+        } else {
+            Logf("DX11 ResizeBuffers completed: HRESULT=0x%08X.", static_cast<unsigned int>(hr));
+        }
     }
-
     return hr;
 }

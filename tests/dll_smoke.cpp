@@ -8,8 +8,10 @@ int main(int argc, char** argv) {
     auto stop = reinterpret_cast<void(WINAPI*)()>(GetProcAddress(module, "_AC4ToolsRequestShutdown@0"));
     auto stopped = reinterpret_cast<BOOL(WINAPI*)()>(GetProcAddress(module, "_AC4ToolsIsStopped@0"));
     if (!stop || !stopped) { puts("Missing lifecycle exports."); return 1; }
-    // Give the actual ASI time to run discovery in this unsupported process.
-    Sleep(1000);
+    // The default unsupported-build path must stop by itself, without hooks.
+    const ULONGLONG startupDeadline = GetTickCount64() + 10000;
+    while (!stopped() && GetTickCount64() < startupDeadline) Sleep(25);
+    if (!stopped()) { puts("Unsupported ASI did not stop before hook setup."); return 1; }
     FreeLibrary(module);
     HMODULE mapped = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -21,6 +23,6 @@ int main(int argc, char** argv) {
     while (!stopped() && GetTickCount64() < deadline) Sleep(25);
     if (!stopped()) { puts("ASI did not stop within 10 seconds."); return 1; }
     stop(); // repeated requests are harmless
-    puts("PASS: compiled ASI loads in unsupported AC4BFSP.exe, remains pinned, and stops.");
+    puts("PASS: compiled ASI stops automatically in unsupported AC4BFSP.exe, remains pinned, and accepts repeated stop requests.");
     return 0;
 }
