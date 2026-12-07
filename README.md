@@ -17,7 +17,7 @@ Timestamp: 2023-11-14 14:41:36
 SHA256: 732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD
 ```
 
-All gameplay features require this exact SHA-256 and the original image base (`0x00400000`). A mismatch, failed hash calculation, or relocated image disables gameplay initialization, actions, hotkeys, memory scans, and lazy patch installation before any game addresses are probed. The overlay and System diagnostics remain available. Pattern-based features use the same build gate; there is no unsupported-build override.
+All gameplay features require this exact SHA-256 and the original image base (`0x00400000`). A mismatch, failed hash calculation, or relocated image disables gameplay initialization, actions, hotkeys, memory scans, and lazy patch installation before any game addresses are probed. By default AC4Tools also stops before installing any overlay or input hooks, so an unsupported executable can launch without AC4Tools touching its runtime. To opt into keyboard-only overlay diagnostics, set `EnableUnsupportedOverlay = 1` under `[System]` in `scripts/AC4Tools.ini` with the game closed. If startup still fails, reset it to `0`. This does not enable gameplay patches or input hooks. Pattern-based features use the same build gate; there is no unsupported-build gameplay override.
 
 On the supported build, individual patch sites must also match their expected bytes. Pattern searches inspect committed executable pages and require a unique match. Unknown or unreadable bytes refuse that feature and are logged. These checks reduce address/build errors; they cannot guarantee compatibility with arbitrary third-party changes to a running game.
 
@@ -96,7 +96,7 @@ Unlocks can irreversibly softlock your save if an unlocked item was supposed to 
 - In-game UI opened with the configured menu hotkey, `B` by default
 - Optional console and file logging for patch status and diagnostics
 - INFO/WARN/ERROR log levels; console warnings are yellow and errors are red
-- DX11 swap-chain resize/reset handling for better overlay compatibility, including ReShade setups
+- DX11 swap-chain resize handling: render only when the menu is visible, restore render targets and depth state, release overlay back-buffer references before Present, and defer buffer acquisition until a later frame.
 
 ## Notes
 

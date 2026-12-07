@@ -48,11 +48,22 @@ DWORD WINAPI MainThread(void*) {
     {
         StateGuard stateGuard(g_stateLock);
         InitModuleDir(); InitGameInfo(); LoadConfig(); LogGameInfo();
-        if (!g_supportedBuild) LogWarn("Gameplay disabled: supported SHA256 and image base are required.");
+        if (!g_supportedBuild) {
+            LogWarn("Gameplay disabled: supported SHA256 and image base are required.");
+            char path[MAX_PATH]{};
+            ConfigPath(path, sizeof(path));
+            if (GetPrivateProfileIntA("System", "EnableUnsupportedOverlay", 0, path) != 1) {
+                LogWarn("Unsupported executable: AC4Tools stopped before installing any hooks. EnableUnsupportedOverlay=1 opts into keyboard-only diagnostics.");
+                g_stopping.store(true);
+                g_stopped.store(true);
+                return 0;
+            }
+            LogWarn("Unsupported executable: diagnostic overlay only; gameplay and input hooks remain disabled.");
+        }
         PublishCaveState();
-        InstallPatches();
+        if (g_supportedBuild) InstallPatches();
         const bool overlayReady = InstallDx11Hook();
-        if (overlayReady) {
+        if (overlayReady && g_supportedBuild) {
             InstallDirectInputHook(); InstallKeyboardStateHooks(); InstallXInputHooks();
         }
         if (!overlayReady || !g_hooks.EnableAll()) {
